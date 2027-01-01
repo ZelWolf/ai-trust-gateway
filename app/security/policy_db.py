@@ -20,7 +20,7 @@ class PolicyDatabase:
         self.vector_store = None
 
         self.score_threshold = float(
-            os.getenv("POLICY_SCORE_THRESHOLD", "0.45")
+            os.getenv("POLICY_SCORE_THRESHOLD", "0.16")
         )
 
         self._initialize_db()
@@ -113,21 +113,6 @@ class PolicyDatabase:
             )
         )
 
-        print(f"\n[DEBUG RAG] Query: '{query}'")
-        print(f"[DEBUG RAG] Category Filter: '{category}'")
-
-        for doc, score in results_with_scores:
-            print(
-                f"[DEBUG RAG] Found "
-                f"{doc.metadata.get('policy_id')} | "
-                f"Score: {score:.4f}"
-            )
-
-        print(
-            f"[DEBUG RAG] Current Threshold: "
-            f"{self.score_threshold}\n"
-        )
-
         filtered_docs = [
             doc for doc, score in results_with_scores
             if score >= self.score_threshold
@@ -147,4 +132,13 @@ class PolicyDatabase:
                 docs.append(Document(page_content=text, metadata=meta))
         return docs
 
-policy_db = PolicyDatabase()
+
+_policy_db: PolicyDatabase | None = None
+
+
+def get_policy_db() -> PolicyDatabase:
+    """Lazily construct the process-wide policy database."""
+    global _policy_db
+    if _policy_db is None:
+        _policy_db = PolicyDatabase()
+    return _policy_db

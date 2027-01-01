@@ -2,7 +2,6 @@ import os
 import time
 import asyncio
 import uuid
-from collections import deque
 from typing import List, Dict, Any, Optional
 from fastapi import FastAPI, HTTPException, status, Security, Request, Depends
 from fastapi.security import APIKeyHeader
@@ -62,9 +61,6 @@ downstream_llm = ChatGroq(
     model="openai/gpt-oss-120b",
     temperature=0.7
 )
-
-# In-Memory Telemetry Ring Buffer (Holds last 100 requests for the SOC Dashboard)
-TELEMETRY_LOGS = deque(maxlen=100)
 
 
 # UNIFIED SCHEMAS
@@ -157,12 +153,7 @@ async def run_pipeline(prompt: str, db: Session) -> SecurityDecision:
     is_safe = l2_result.get("is_safe", True)
     intent = l2_result.get("intent_category", "BENIGN")
     reasoning = l2_result.get("reasoning", "Passed evaluation.")
-
-    # Extract Policy ID if present in reasoning string
-    policy_id = None
-    if "POL-" in reasoning:
-        start_idx = reasoning.find("POL-")
-        policy_id = reasoning[start_idx:start_idx + 11].split()[0].strip(".,:;\"'")
+    policy_id = l2_result.get("policy_id")
 
     #  ARCHITECTURAL SAFETY FLOOR
     # Overrule the Judge if the Classifier caught a hard prompt injection keyword

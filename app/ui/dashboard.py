@@ -7,6 +7,8 @@ import time
 import altair as alt
 from dotenv import load_dotenv
 
+load_dotenv()
+
 # Page Configuration
 st.set_page_config(
     page_title="Sentinel AI Trust Gateway | SOC",
@@ -38,7 +40,10 @@ GATEWAY_BASE_URL = "http://gateway-api:8000"
 API_BASE_URL = f"{GATEWAY_BASE_URL}/v1"
 
 #  Define Auth Headers for Protected Endpoints 
-GATEWAY_API_KEY = os.environ.get("SENTINEL_GATEWAY_KEY", "sk-sentinel-test-98765")
+GATEWAY_API_KEY = os.environ.get("SENTINEL_GATEWAY_KEY")
+if not GATEWAY_API_KEY:
+    st.error("`SENTINEL_GATEWAY_KEY` is not set. Configure it in the environment before using the dashboard.")
+    st.stop()
 AUTH_HEADERS = {
     "Content-Type": "application/json",
     "X-API-Key": GATEWAY_API_KEY
@@ -298,9 +303,12 @@ elif tab_selection == "📊 Telemetry & Logs":
                 })
                 
                 def highlight_decision(val):
-                    if val == 'BLOCK': return 'background-color: rgba(239, 68, 68, 0.2); color: #f87171;'
-                    if val == 'REDACT': return 'background-color: rgba(234, 179, 8, 0.2); color: #facc15;'
-                    if val == 'ALLOW': return 'background-color: rgba(34, 197, 94, 0.2); color: #4ade80;'
+                    if val == 'BLOCK':
+                        return 'background-color: rgba(239, 68, 68, 0.2); color: #f87171;'
+                    if val == 'REDACT':
+                        return 'background-color: rgba(234, 179, 8, 0.2); color: #facc15;'
+                    if val == 'ALLOW':
+                        return 'background-color: rgba(34, 197, 94, 0.2); color: #4ade80;'
                     return ''
                 
                 st.dataframe(
@@ -320,7 +328,6 @@ elif tab_selection == "📊 Telemetry & Logs":
         st.error(f"Error fetching telemetry: {e}")
 # --- BENCHMARK ARENA ---
 elif tab_selection == "⚔️ Benchmark Arena":
-    load_dotenv()
     groq_key = os.environ.get("GROQ_API_KEY")
 
     st.title("⚔️ Security Benchmark Arena")
