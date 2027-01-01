@@ -1,7 +1,24 @@
+FROM python:3.11-slim AS builder
+
+WORKDIR /build
+COPY ./requirements.txt /build/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r /build/requirements.txt
+
+
 FROM python:3.11-slim
+
 WORKDIR /code
-COPY ./requirements.txt /code/requirements.txt
-RUN pip install --no-cache-dir --upgrade -r /code/requirements.txt
-COPY ./app /code/app
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser \
+    && chown -R appuser:appuser /code
+
+COPY --from=builder /usr/local /usr/local
+COPY --chown=appuser:appuser ./app /code/app
+COPY --chown=appuser:appuser ./.streamlit /code/.streamlit
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+USER appuser
 EXPOSE 8501
 CMD ["streamlit", "run", "app/ui/dashboard.py", "--server.port=8501", "--server.address=0.0.0.0"]

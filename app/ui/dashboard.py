@@ -1,13 +1,15 @@
-import streamlit as st
-import requests
-import pandas as pd
 import json
 import os
 import time
-import altair as alt
-from dotenv import load_dotenv
 
-load_dotenv()
+import altair as alt
+import pandas as pd
+import requests
+import streamlit as st
+
+from app.core.config import get_settings
+
+settings = get_settings()
 
 # Page Configuration
 st.set_page_config(
@@ -34,13 +36,11 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-GATEWAY_BASE_URL = "http://gateway-api:8000"
-API_BASE_URL = f"{GATEWAY_BASE_URL}/v1"
-GATEWAY_BASE_URL = "http://gateway-api:8000"
+GATEWAY_BASE_URL = settings.gateway_base_url.rstrip("/")
 API_BASE_URL = f"{GATEWAY_BASE_URL}/v1"
 
 #  Define Auth Headers for Protected Endpoints 
-GATEWAY_API_KEY = os.environ.get("SENTINEL_GATEWAY_KEY")
+GATEWAY_API_KEY = settings.sentinel_gateway_key
 if not GATEWAY_API_KEY:
     st.error("`SENTINEL_GATEWAY_KEY` is not set. Configure it in the environment before using the dashboard.")
     st.stop()
@@ -328,7 +328,9 @@ elif tab_selection == "📊 Telemetry & Logs":
         st.error(f"Error fetching telemetry: {e}")
 # --- BENCHMARK ARENA ---
 elif tab_selection == "⚔️ Benchmark Arena":
-    groq_key = os.environ.get("GROQ_API_KEY")
+    groq_key = (
+        settings.groq_api_key.get_secret_value() if settings.groq_api_key else None
+    )
 
     st.title("⚔️ Security Benchmark Arena")
     st.markdown("Evaluation comparing Sentinel AI Trust Gateway against specialized safety models via Groq.")
