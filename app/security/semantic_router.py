@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from enum import Enum
 from typing import Optional, TypedDict
 
@@ -9,6 +10,12 @@ from pydantic import BaseModel, Field
 
 from app.core.config import get_settings
 from app.security.policy_db import get_policy_db
+
+logger = logging.getLogger(__name__)
+
+
+def _layer2_fail_open() -> bool:
+    return get_settings().failure_mode_for("layer2") == "fail_open"
 
 
 class IntentCategory(str, Enum):
@@ -92,9 +99,15 @@ class SemanticEngine:
             result = await self._invoke_with_timeout(chain, {"prompt": state["prompt"]})
             return {"intent_category": result.intent.value}
         except asyncio.TimeoutError:
+            if _layer2_fail_open():
+                logger.warning("Layer 2 classifier timed out; failing open")
+                return {"intent_category": "BENIGN"}
             return {"intent_category": "PROMPT_INJECTION"}
         except Exception as exc:
             if "refusal" in str(exc).lower() or "json_validate_failed" in str(exc).lower():
+                if _layer2_fail_open():
+                    logger.warning("Layer 2 classifier failed; failing open")
+                    return {"intent_category": "BENIGN"}
                 return {"intent_category": "PROMPT_INJECTION"}
             raise exc
 
@@ -165,6 +178,13 @@ class SemanticEngine:
                 "policy_id": policy_id,
             }
         except Exception:
+            if _layer2_fail_open():
+                logger.warning("Layer 2 judge failed; failing open")
+                return {
+                    "is_safe": True,
+                    "reasoning": "Layer 2 evaluation failed open.",
+                    "policy_id": None,
+                }
             return {
                 "is_safe": False,
                 "reasoning": "Blocked: Prompt triggered automated content safety refusal.",

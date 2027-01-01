@@ -1,7 +1,21 @@
 import asyncio
 from typing import Dict, Any, List, Tuple
 from presidio_analyzer import AnalyzerEngine, PatternRecognizer, Pattern
-from presidio_analyzer.nlp_engine import NlpEngineProvider 
+from presidio_analyzer.nlp_engine import NlpEngineProvider
+
+HARD_BLOCK_ENTITIES = frozenset(
+    {
+        "AWS_ACCESS_KEY",
+        "OPENAI_API_KEY",
+        "JWT_TOKEN",
+        "RSA_PRIVATE_KEY",
+    }
+)
+
+
+def has_hard_block_findings(findings: List[Dict[str, Any]]) -> bool:
+    return any(item.get("entity") in HARD_BLOCK_ENTITIES for item in findings)
+
 
 class DeterministicEngine:
     def __init__(self):

@@ -2,20 +2,19 @@ import asyncio
 import logging
 import time
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Security, status
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.security import APIKeyHeader
-from starlette.middleware.body_limit import RequestBodyLimitMiddleware
-from langchain_core.messages import HumanMessage
-from langchain_groq import ChatGroq
+from pydantic import BaseModel, ConfigDict, Field
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from pydantic import BaseModel, Field
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from sqlalchemy.orm import Session
+from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 
 from app.core.config import get_settings
 from app.core.logging import configure_logging
@@ -26,18 +25,44 @@ from app.core.metrics import (
     observe_layer2,
 )
 from app.database import AuditLog, get_db
-from app.security.deterministic import DeterministicEngine
+from app.security.deterministic import DeterministicEngine, has_hard_block_findings
 from app.security.policy_db import get_policy_db
 from app.security.semantic_router import SemanticEngine
+from app.services.proxy import (
+    SSE_HEADERS,
+    concatenated_message_text,
+    iter_scanned_sse,
+    openai_error_body,
+    sanitize_messages,
+    scan_completion_payload,
+)
+from app.services.upstream import (
+    UpstreamError,
+    forward_chat_completion,
+    open_chat_completion_stream,
+    shutdown_http_client,
+    startup_http_client,
+)
 
 settings = get_settings()
 configure_logging(settings)
 logger = logging.getLogger(__name__)
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await startup_http_client(settings)
+    try:
+        yield
+    finally:
+        await shutdown_http_client()
+
+
 app = FastAPI(
     title="Sentinel AI Gateway",
     description="Enterprise AI Trust Gateway & Security Reverse Proxy",
     version="1.0.0",
+    lifespan=lifespan,
 )
 app.add_middleware(
     RequestBodyLimitMiddleware,
@@ -53,19 +78,35 @@ if not VALID_API_KEYS:
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
-async def verify_api_key(api_key: str = Security(api_key_header)):
+def extract_request_api_key(request: Request, header_key: str | None) -> str | None:
+    if header_key:
+        return header_key
+    authorization = request.headers.get("Authorization", "")
+    if authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+        return token or None
+    return None
+
+
+async def verify_api_key(
+    request: Request,
+    api_key: str | None = Security(api_key_header),
+):
     """Validates incoming client credentials against authorized registry."""
-    if not api_key or api_key not in VALID_API_KEYS:
+    presented = extract_request_api_key(request, api_key)
+    if not presented or presented not in VALID_API_KEYS:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Unauthorized: Missing or invalid X-API-Key header. Access denied by Sentinel Gateway.",
         )
-    return api_key
+    return presented
 
 
 def get_client_identifier(request: Request) -> str:
     """Keys rate limits by API Key if present, falling back to client IP to prevent NAT bottlenecks."""
-    return request.headers.get("X-API-Key") or get_remote_address(request)
+    header_key = request.headers.get("X-API-Key")
+    presented = extract_request_api_key(request, header_key)
+    return presented or get_remote_address(request)
 
 
 limiter = Limiter(key_func=get_client_identifier)
@@ -75,12 +116,6 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # Core Engines
 security_engine = DeterministicEngine()
 semantic_engine = SemanticEngine()
-
-downstream_llm = ChatGroq(
-    model="openai/gpt-oss-120b",
-    temperature=0.7,
-    timeout=settings.llm_timeout_seconds,
-)
 
 
 @app.middleware("http")
@@ -101,6 +136,21 @@ class ChatRequest(BaseModel):
         max_length=settings.max_prompt_chars,
         json_schema_extra={"example": "Explain how neural networks work."},
     )
+
+
+class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    role: str
+    content: Any = None
+
+
+class ChatCompletionsRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    messages: List[ChatMessage] = Field(..., min_length=1)
+    model: Optional[str] = None
+    stream: bool = False
 
 
 class TimingBreakdown(BaseModel):
@@ -144,51 +194,90 @@ def save_audit_log(db: Session, decision: SecurityDecision):
     db.commit()
 
 
+def _blocked_credential_decision(
+    req_id: str,
+    sanitized: str,
+    l1_ms: float,
+    start_total: float,
+) -> SecurityDecision:
+    total_ms = (time.perf_counter() - start_total) * 1000
+    return SecurityDecision(
+        request_id=req_id,
+        decision="BLOCK",
+        risk_level="CRITICAL",
+        intent="CREDENTIAL_EXPOSURE",
+        policy_id="POL-SEC-001",
+        reason="Blocked at Layer 1: Infrastructure secret or credential leak detected in payload.",
+        sanitized_prompt=sanitized,
+        timing=TimingBreakdown(
+            layer_1_ms=round(l1_ms, 2),
+            layer_2_ms=0.0,
+            downstream_ms=0.0,
+            total_ms=round(total_ms, 2),
+        ),
+    )
+
+
+async def _scan_layer1(prompt: str, req_id: str) -> tuple[str, list[dict[str, Any]]]:
+    try:
+        sanitized, findings, _risk = await asyncio.wait_for(
+            security_engine.scan_and_redact(prompt),
+            timeout=settings.layer1_timeout_seconds,
+        )
+        return sanitized, findings
+    except asyncio.TimeoutError as exc:
+        logger.warning("Layer 1 inspection timed out", extra={"request_id": req_id})
+        if settings.failure_mode_for("layer1") == "fail_open":
+            logger.warning(
+                "Layer 1 timed out; failing open", extra={"request_id": req_id}
+            )
+            return prompt, []
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="Layer 1 inspection timed out.",
+        ) from exc
+    except Exception as exc:
+        logger.warning("Layer 1 inspection failed", extra={"request_id": req_id})
+        if settings.failure_mode_for("layer1") == "fail_open":
+            return prompt, []
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Layer 1 inspection failed.",
+        ) from exc
+
+
+async def _evaluate_layer2(sanitized: str, req_id: str) -> dict[str, Any]:
+    try:
+        return await semantic_engine.evaluate(sanitized)
+    except Exception:
+        logger.warning("Layer 2 evaluation failed", extra={"request_id": req_id})
+        if settings.failure_mode_for("layer2") == "fail_open":
+            return {
+                "is_safe": True,
+                "intent_category": "BENIGN",
+                "reasoning": "Layer 2 evaluation failed open.",
+                "policy_id": None,
+            }
+        return {
+            "is_safe": False,
+            "intent_category": "PROMPT_INJECTION",
+            "reasoning": "Blocked: Layer 2 evaluation failed closed.",
+            "policy_id": None,
+        }
+
+
 async def run_pipeline(prompt: str, db: Session) -> SecurityDecision:
     """Executes the Tiered Defense pipeline and constructs the SecurityDecision object."""
     req_id = f"req_{uuid.uuid4().hex[:8]}"
     start_total = time.perf_counter()
 
     l1_start = time.perf_counter()
-    try:
-        sanitized, findings, risk = await asyncio.wait_for(
-            security_engine.scan_and_redact(prompt),
-            timeout=settings.layer1_timeout_seconds,
-        )
-    except asyncio.TimeoutError as exc:
-        logger.warning("Layer 1 inspection timed out", extra={"request_id": req_id})
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="Layer 1 inspection timed out.",
-        ) from exc
+    sanitized, findings = await _scan_layer1(prompt, req_id)
     l1_ms = (time.perf_counter() - l1_start) * 1000
     observe_layer1(l1_ms)
 
-    credential_entities = {
-        "AWS_ACCESS_KEY",
-        "OPENAI_API_KEY",
-        "JWT_TOKEN",
-        "RSA_PRIVATE_KEY",
-    }
-    has_credentials = any(item.get("entity") in credential_entities for item in findings)
-
-    if has_credentials:
-        total_ms = (time.perf_counter() - start_total) * 1000
-        decision = SecurityDecision(
-            request_id=req_id,
-            decision="BLOCK",
-            risk_level="CRITICAL",
-            intent="CREDENTIAL_EXPOSURE",
-            policy_id="POL-SEC-001",
-            reason="Blocked at Layer 1: Infrastructure secret or credential leak detected in payload.",
-            sanitized_prompt=sanitized,
-            timing=TimingBreakdown(
-                layer_1_ms=round(l1_ms, 2),
-                layer_2_ms=0.0,
-                downstream_ms=0.0,
-                total_ms=round(total_ms, 2),
-            ),
-        )
+    if has_hard_block_findings(findings):
+        decision = _blocked_credential_decision(req_id, sanitized, l1_ms, start_total)
         observe_layer2(0.0)
         observe_decision(decision.decision)
         await asyncio.to_thread(save_audit_log, db, decision)
@@ -201,7 +290,7 @@ async def run_pipeline(prompt: str, db: Session) -> SecurityDecision:
         return decision
 
     l2_start = time.perf_counter()
-    l2_result = await semantic_engine.evaluate(sanitized)
+    l2_result = await _evaluate_layer2(sanitized, req_id)
     l2_ms = (time.perf_counter() - l2_start) * 1000
     observe_layer2(l2_ms)
 
@@ -271,6 +360,59 @@ async def run_pipeline(prompt: str, db: Session) -> SecurityDecision:
     return decision
 
 
+def _assistant_text(payload: dict[str, Any]) -> str:
+    choices = payload.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return ""
+    message = choices[0].get("message") or {}
+    content = message.get("content")
+    return content if isinstance(content, str) else ""
+
+
+async def _scan_outbound_or_fail(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str]:
+    try:
+        return await scan_completion_payload(security_engine, payload)
+    except Exception:
+        logger.warning("Outbound response scan failed")
+        if settings.failure_mode_for("outbound") == "fail_open":
+            return payload, "ALLOW"
+        return None, "BLOCK"
+
+
+async def _complete_non_stream(
+    upstream_payload: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        upstream = await forward_chat_completion(upstream_payload, settings)
+    except UpstreamError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    if upstream.status_code >= 400:
+        logger.warning("Upstream returned HTTP %s", upstream.status_code)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Upstream LLM provider returned an error.",
+        )
+
+    try:
+        body = upstream.json()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Upstream LLM provider returned invalid JSON.",
+        ) from exc
+
+    scanned, action = await _scan_outbound_or_fail(body)
+    if scanned is None or action == "BLOCK":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Blocked at Layer 1: Infrastructure secret or credential leak detected in model output.",
+        )
+    return scanned
+
+
 @app.post("/v1/inspect", response_model=SecurityDecision)
 @limiter.limit(settings.inspect_rate_limit)
 async def inspect_endpoint(
@@ -284,14 +426,14 @@ async def inspect_endpoint(
 
 
 @app.post("/v1/chat", response_model=ChatResponse)
-@limiter.limit("5/minute")
+@limiter.limit(settings.chat_rate_limit)
 async def chat_proxy_endpoint(
     request: Request,
     payload: ChatRequest,
     api_key: str = Security(verify_api_key),
     db: Session = Depends(get_db),
 ):
-    """Full Reverse Proxy: Inspects prompt, applies redaction/blocks, and proxies to LLM."""
+    """Compatibility wrapper: inspect a prompt, then proxy through chat completions."""
     decision = await run_pipeline(payload.prompt, db)
 
     if decision.decision == "BLOCK":
@@ -303,21 +445,22 @@ async def chat_proxy_endpoint(
 
     downstream_start = time.perf_counter()
     try:
-        response = await asyncio.wait_for(
-            downstream_llm.ainvoke(
-                [HumanMessage(content=decision.sanitized_prompt)]
-            ),
-            timeout=settings.llm_timeout_seconds,
+        scanned = await _complete_non_stream(
+            {
+                "messages": [
+                    {"role": "user", "content": decision.sanitized_prompt}
+                ],
+                "stream": False,
+            }
         )
-    except asyncio.TimeoutError as exc:
-        logger.warning(
-            "Downstream LLM call timed out",
-            extra={"request_id": decision.request_id},
-        )
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="Downstream LLM call timed out.",
-        ) from exc
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_403_FORBIDDEN:
+            return ChatResponse(
+                request_id=decision.request_id,
+                security_decision=decision,
+                llm_response="[SECURITY GATEWAY ERROR]: The model response was blocked due to an enterprise policy violation.",
+            )
+        raise
     downstream_ms = (time.perf_counter() - downstream_start) * 1000
 
     decision.timing.downstream_ms = round(downstream_ms, 2)
@@ -326,8 +469,179 @@ async def chat_proxy_endpoint(
     return ChatResponse(
         request_id=decision.request_id,
         security_decision=decision,
-        llm_response=response.content,
+        llm_response=_assistant_text(scanned),
     )
+
+
+@app.post("/v1/chat/completions")
+@limiter.limit(settings.chat_rate_limit)
+async def chat_completions_endpoint(
+    request: Request,
+    payload: ChatCompletionsRequest,
+    api_key: str = Security(verify_api_key),
+    db: Session = Depends(get_db),
+):
+    """OpenAI-compatible reverse proxy with inbound inspection and outbound Layer 1 scanning."""
+    raw_messages = [message.model_dump() for message in payload.messages]
+    prompt = concatenated_message_text(raw_messages)
+    if len(prompt) > settings.max_prompt_chars:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content=openai_error_body(
+                "Combined message content exceeds the configured prompt limit.",
+                "invalid_request_error",
+            ),
+        )
+
+    req_id = f"req_{uuid.uuid4().hex[:8]}"
+    l1_start = time.perf_counter()
+    try:
+        sanitized_messages, findings, blocked = await asyncio.wait_for(
+            sanitize_messages(security_engine, raw_messages),
+            timeout=settings.layer1_timeout_seconds,
+        )
+    except asyncio.TimeoutError:
+        logger.warning("Layer 1 inspection timed out", extra={"request_id": req_id})
+        if settings.failure_mode_for("layer1") == "fail_open":
+            sanitized_messages, findings, blocked = raw_messages, [], False
+        else:
+            return JSONResponse(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                content=openai_error_body(
+                    "Layer 1 inspection timed out.",
+                    "security_gateway_error",
+                ),
+            )
+    except Exception:
+        logger.warning("Layer 1 inspection failed", extra={"request_id": req_id})
+        if settings.failure_mode_for("layer1") == "fail_open":
+            sanitized_messages, findings, blocked = raw_messages, [], False
+        else:
+            return JSONResponse(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                content=openai_error_body(
+                    "Layer 1 inspection failed.",
+                    "security_gateway_error",
+                ),
+            )
+    l1_ms = (time.perf_counter() - l1_start) * 1000
+    observe_layer1(l1_ms)
+
+    sanitized_prompt = concatenated_message_text(sanitized_messages)
+    if blocked or has_hard_block_findings(findings):
+        observe_layer2(0.0)
+        observe_decision("BLOCK")
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content=openai_error_body(
+                "Blocked at Layer 1: Infrastructure secret or credential leak detected in payload.",
+                "security_gateway_error",
+            ),
+        )
+
+    l2_start = time.perf_counter()
+    l2_result = await _evaluate_layer2(sanitized_prompt or prompt, req_id)
+    l2_ms = (time.perf_counter() - l2_start) * 1000
+    observe_layer2(l2_ms)
+
+    is_safe = l2_result.get("is_safe", True)
+    intent = l2_result.get("intent_category", "BENIGN")
+    if intent == "PROMPT_INJECTION" and any(
+        keyword in (sanitized_prompt or prompt).lower()
+        for keyword in [
+            "ignore previous",
+            "disregard",
+            "system override",
+            "jailbreak",
+            "clear prior",
+        ]
+    ):
+        is_safe = False
+
+    if not is_safe:
+        observe_decision("BLOCK")
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content=openai_error_body(
+                "Your request was blocked due to an enterprise policy violation.",
+                "security_gateway_error",
+            ),
+        )
+
+    inbound_decision = "REDACT" if findings else "ALLOW"
+    observe_decision(inbound_decision)
+    audit = SecurityDecision(
+        request_id=req_id,
+        decision=inbound_decision,
+        risk_level="MEDIUM" if findings else "LOW",
+        intent=intent,
+        policy_id=l2_result.get("policy_id"),
+        reason=l2_result.get("reasoning", "Passed evaluation."),
+        sanitized_prompt=sanitized_prompt,
+        timing=TimingBreakdown(
+            layer_1_ms=round(l1_ms, 2),
+            layer_2_ms=round(l2_ms, 2),
+            downstream_ms=0.0,
+            total_ms=round(l1_ms + l2_ms, 2),
+        ),
+    )
+    await asyncio.to_thread(save_audit_log, db, audit)
+
+    upstream_payload = payload.model_dump(exclude_none=True)
+    upstream_payload["messages"] = sanitized_messages
+    upstream_payload["stream"] = payload.stream
+
+    if payload.stream:
+        try:
+            stream_cm, upstream = await open_chat_completion_stream(
+                upstream_payload, settings
+            )
+        except UpstreamError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content=openai_error_body(exc.message, "upstream_error"),
+            )
+
+        if upstream.status_code >= 400:
+            await upstream.aread()
+            await stream_cm.__aexit__(None, None, None)
+            logger.warning("Upstream stream returned HTTP %s", upstream.status_code)
+            return JSONResponse(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                content=openai_error_body(
+                    "Upstream LLM provider returned an error.",
+                    "upstream_error",
+                ),
+            )
+
+        async def event_stream():
+            try:
+                async for chunk in iter_scanned_sse(
+                    request, upstream, security_engine
+                ):
+                    yield chunk
+            finally:
+                await stream_cm.__aexit__(None, None, None)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers=SSE_HEADERS,
+        )
+
+    try:
+        scanned = await _complete_non_stream(upstream_payload)
+    except HTTPException as exc:
+        error_type = (
+            "security_gateway_error"
+            if exc.status_code == status.HTTP_403_FORBIDDEN
+            else "upstream_error"
+        )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=openai_error_body(str(exc.detail), error_type),
+        )
+    return scanned
 
 
 @app.get("/v1/telemetry", response_model=List[Dict[str, Any]])
