@@ -6,6 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 FailureMode = Literal["fail_closed", "fail_open"]
 FailureTier = Literal["layer1", "layer2", "outbound"]
+PipelineMode = Literal["full", "fast"]
 
 
 class Settings(BaseSettings):
@@ -20,11 +21,18 @@ class Settings(BaseSettings):
     groq_api_key: SecretStr | None = None
     sentinel_api_keys: str = ""
     sentinel_gateway_key: str | None = None
+    sentinel_admin_key: SecretStr | None = None
+    sentinel_default_mode: PipelineMode = "full"
     inspect_rate_limit: str = "10/minute"
     chat_rate_limit: str = "5/minute"
     policy_score_threshold: float = 0.16
+    policy_directory: str = "app/security/policies"
     chroma_persist_directory: str = "./chroma_data"
     sqlite_dir: str = "./data"
+    layer2_cache_ttl_seconds: float = Field(default=300.0, gt=0)
+    layer2_cache_maxsize: int = Field(default=1024, ge=1)
+    policy_cache_ttl_seconds: float = Field(default=300.0, gt=0)
+    policy_cache_maxsize: int = Field(default=1024, ge=1)
     max_request_body_bytes: int = Field(default=262144, ge=1)
     max_prompt_chars: int = Field(default=200_000, ge=1)
     layer1_timeout_seconds: float = Field(default=5.0, gt=0)
@@ -97,7 +105,16 @@ class Settings(BaseSettings):
         values.extend(sorted(self.api_key_set))
         if self.sentinel_gateway_key and self.sentinel_gateway_key.strip():
             values.append(self.sentinel_gateway_key.strip())
+        if self.sentinel_admin_key:
+            admin_value = self.sentinel_admin_key.get_secret_value().strip()
+            if admin_value:
+                values.append(admin_value)
         return values
+
+    def resolved_admin_key(self) -> str:
+        if self.sentinel_admin_key is None:
+            return ""
+        return self.sentinel_admin_key.get_secret_value().strip()
 
 
 @lru_cache

@@ -17,6 +17,13 @@ def test_settings_defaults(monkeypatch) -> None:
     monkeypatch.delenv("FAILURE_MODE_LAYER1", raising=False)
     monkeypatch.delenv("FAILURE_MODE_LAYER2", raising=False)
     monkeypatch.delenv("FAILURE_MODE_OUTBOUND", raising=False)
+    monkeypatch.delenv("SENTINEL_DEFAULT_MODE", raising=False)
+    monkeypatch.delenv("SENTINEL_ADMIN_KEY", raising=False)
+    monkeypatch.delenv("POLICY_DIRECTORY", raising=False)
+    monkeypatch.delenv("LAYER2_CACHE_TTL_SECONDS", raising=False)
+    monkeypatch.delenv("LAYER2_CACHE_MAXSIZE", raising=False)
+    monkeypatch.delenv("POLICY_CACHE_TTL_SECONDS", raising=False)
+    monkeypatch.delenv("POLICY_CACHE_MAXSIZE", raising=False)
     settings = Settings(_env_file=None)
 
     assert settings.inspect_rate_limit == "10/minute"
@@ -33,6 +40,13 @@ def test_settings_defaults(monkeypatch) -> None:
     assert settings.failure_mode_layer1 == "fail_closed"
     assert settings.failure_mode_layer2 == "fail_closed"
     assert settings.failure_mode_outbound == "fail_closed"
+    assert settings.sentinel_default_mode == "full"
+    assert settings.sentinel_admin_key is None
+    assert settings.policy_directory == "app/security/policies"
+    assert settings.layer2_cache_ttl_seconds == 300.0
+    assert settings.layer2_cache_maxsize == 1024
+    assert settings.policy_cache_ttl_seconds == 300.0
+    assert settings.policy_cache_maxsize == 1024
     assert settings.chat_completions_url == (
         "https://api.groq.com/openai/v1/chat/completions"
     )
@@ -54,6 +68,13 @@ def test_settings_env_overrides(monkeypatch) -> None:
     monkeypatch.setenv("FAILURE_MODE_LAYER1", "fail_open")
     monkeypatch.setenv("FAILURE_MODE_LAYER2", "fail_open")
     monkeypatch.setenv("FAILURE_MODE_OUTBOUND", "fail_open")
+    monkeypatch.setenv("SENTINEL_DEFAULT_MODE", "fast")
+    monkeypatch.setenv("SENTINEL_ADMIN_KEY", "override-admin-key")
+    monkeypatch.setenv("POLICY_DIRECTORY", "/tmp/policies")
+    monkeypatch.setenv("LAYER2_CACHE_TTL_SECONDS", "30")
+    monkeypatch.setenv("LAYER2_CACHE_MAXSIZE", "16")
+    monkeypatch.setenv("POLICY_CACHE_TTL_SECONDS", "45")
+    monkeypatch.setenv("POLICY_CACHE_MAXSIZE", "32")
     settings = Settings(_env_file=None)
 
     assert settings.inspect_rate_limit == "1000/minute"
@@ -71,6 +92,14 @@ def test_settings_env_overrides(monkeypatch) -> None:
     assert settings.failure_mode_for("layer1") == "fail_open"
     assert settings.failure_mode_for("layer2") == "fail_open"
     assert settings.failure_mode_for("outbound") == "fail_open"
+    assert settings.sentinel_default_mode == "fast"
+    assert settings.resolved_admin_key() == "override-admin-key"
+    assert "override-admin-key" in settings.secret_values()
+    assert settings.policy_directory == "/tmp/policies"
+    assert settings.layer2_cache_ttl_seconds == 30.0
+    assert settings.layer2_cache_maxsize == 16
+    assert settings.policy_cache_ttl_seconds == 45.0
+    assert settings.policy_cache_maxsize == 32
     assert settings.chat_completions_url == "https://api.openai.com/v1/chat/completions"
 
 
@@ -95,6 +124,7 @@ def test_get_settings_reads_dummy_test_credentials() -> None:
     assert "test-sentinel-key" in settings.api_key_set
     assert settings.groq_api_key is not None
     assert settings.resolved_upstream_api_key() == "test-upstream-key"
+    assert settings.resolved_admin_key() == "test-admin-key"
 
 
 def test_upstream_api_key_falls_back_to_groq(monkeypatch) -> None:
