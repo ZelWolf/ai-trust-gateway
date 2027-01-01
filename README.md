@@ -9,10 +9,10 @@
 [![Uvicorn](https://img.shields.io/badge/Uvicorn-0.30.1-499848)](https://www.uvicorn.org/)
 [![Pydantic](https://img.shields.io/badge/Pydantic-2.13.5-E92063?logo=pydantic&logoColor=white)](https://docs.pydantic.dev/)
 [![Presidio](https://img.shields.io/badge/Microsoft-Presidio-0078D4?logo=microsoft&logoColor=white)](https://microsoft.github.io/presidio/)
-[![spaCy](https://img.shields.io/badge/spaCy-3.7.5-09A3D5?logo=spacy&logoColor=white)](https://spacy.io/)
-[![LangChain](https://img.shields.io/badge/LangChain-0.2.6-1C3C3C)](https://www.langchain.com/)
-[![LangGraph](https://img.shields.io/badge/LangGraph-0.1.4-FF5722)](https://langchain-ai.github.io/langgraph/)
-[![ChromaDB](https://img.shields.io/badge/ChromaDB-0.5.3-orange)](https://www.trychroma.com/)
+[![spaCy](https://img.shields.io/badge/spaCy-3.8.21-09A3D5?logo=spacy&logoColor=white)](https://spacy.io/)
+[![LangChain](https://img.shields.io/badge/LangChain-1.7.1-1C3C3C)](https://www.langchain.com/)
+[![LangGraph](https://img.shields.io/badge/LangGraph-1.3.6-FF5722)](https://langchain-ai.github.io/langgraph/)
+[![ChromaDB](https://img.shields.io/badge/ChromaDB-1.5.9-orange)](https://www.trychroma.com/)
 [![Groq](https://img.shields.io/badge/Groq-Inference-F55036)](https://groq.com/)
 [![Streamlit](https://img.shields.io/badge/Streamlit-1.63.0-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
@@ -242,7 +242,7 @@ At the `0.16` calibration point, Sentinel successfully captures adversarial inte
 ##  Tech Stack
 
 - **Core Gateway & API:** FastAPI, Pydantic v2, Uvicorn (Async IO), SlowAPI (DDoS/Rate Limiting)
-- **Data & Persistence:** SQLAlchemy (SQLite via Persistent Volume), Python-Dotenv
+- **Data & Persistence:** SQLAlchemy (SQLite via Persistent Volume), pydantic-settings
 - **Observability UI:** Streamlit, Pandas, Altair (Data Visualization), Custom CSS
 - **Deterministic Guardrails (Layer 1):** Microsoft Presidio Analyzer, spaCy (`en_core_web_sm`), Custom RegEx Engine, Phonenumbers
 - **Semantic Guardrails (Layer 2):** LangChain Core, LangGraph, ChromaDB, FastEmbed
@@ -284,7 +284,9 @@ Sentinel exposes a REST API for inspecting and securing LLM requests.
 | `POST` | `/v1/inspect` | Inspect a prompt and return the security decision |
 | `POST` | `/v1/chat` | Secure a prompt and optionally forward it to the downstream LLM |
 | `GET` | `/v1/telemetry` | Retrieve gateway audit/telemetry data |
-| `GET` | `/health` | Gateway health check |
+| `GET` | `/health` | Liveness probe with config readiness |
+| `GET` | `/ready` | Readiness probe for config and ChromaDB |
+| `GET` | `/metrics` | Prometheus metrics scrape endpoint |
 
 ### `POST /v1/inspect`
 
@@ -334,6 +336,7 @@ source .venv/bin/activate
 ### 3. Install Dependencies
 ```bash
 pip install -r requirements.txt
+python -m spacy download en_core_web_sm
 ```
 
 ### 4. Configure Environment Variables
@@ -345,6 +348,10 @@ SENTINEL_GATEWAY_KEY=choose-a-secret-key     # dashboard credential; must match 
 ANONYMIZED_TELEMETRY=False
 POLICY_SCORE_THRESHOLD=0.16                  # minimum Chroma relevance/similarity score
 # INSPECT_RATE_LIMIT=1000/minute             # optional: raise the 10/minute default for offline evals
+# MAX_REQUEST_BODY_BYTES=262144
+# LAYER1_TIMEOUT_SECONDS=5
+# LLM_TIMEOUT_SECONDS=30
+# LOG_LEVEL=INFO
 ```
 
 ### 5. Deploy the Stack
@@ -355,6 +362,8 @@ docker compose up --build -d
 #### Access the Services 
 - SOC Dashboard: http://localhost:8501
 - API Health Probe: http://localhost:8000/health
+- API Readiness Probe: http://localhost:8000/ready
+- Prometheus Metrics: http://localhost:8000/metrics
 
 
 ## Alternative: Local Development (Bare Metal)
@@ -368,6 +377,7 @@ source .venv/bin/activate
 ```bash
 # Install Dependencies
 pip install -r requirements.txt
+python -m spacy download en_core_web_sm
 ```
 ```bash
 # Terminal 1: Start the FastAPI Gateway Backend
@@ -416,8 +426,14 @@ ai-trust-gateway/
 ├── app/
 │   ├── main.py                     # FastAPI application entrypoint & proxy routes
 │   ├── database.py                 # SQLite SQLAlchemy configuration
+│   ├── core/
+│   │   ├── config.py               # pydantic-settings configuration
+│   │   ├── logging.py              # JSON logging with secret redaction
+│   │   └── metrics.py              # Prometheus counters and histograms
 │   ├── security/
 │   │   ├── deterministic.py        # Layer 1: Presidio & Custom Regex engine
+│   │   ├── embeddings.py           # FastEmbed adapter for LangChain
+│   │   ├── policy_db.py            # ChromaDB policy store
 │   │   └── semantic_router.py      # Layer 2: LangGraph & ChromaDB RAG
 │   └── ui/
 │       ├── dashboard.py            # Streamlit SOC observability dashboard

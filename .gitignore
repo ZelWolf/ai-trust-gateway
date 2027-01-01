@@ -4,6 +4,7 @@ __pycache__/
 .env
 .pytest_cache/
 chroma_data/
+data/
 __pycache__/
 *.sqlite3.env
 .venv
