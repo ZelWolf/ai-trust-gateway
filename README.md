@@ -283,6 +283,7 @@ Sentinel exposes a REST API for inspecting and securing LLM requests.
 |---|---|---|
 | `POST` | `/v1/inspect` | Inspect a prompt and return the security decision |
 | `POST` | `/v1/chat` | Secure a prompt and optionally forward it to the downstream LLM |
+| `POST` | `/v1/chat/completions` | OpenAI-compatible proxy with inbound inspection, SSE streaming, and outbound Layer 1 scanning |
 | `GET` | `/v1/telemetry` | Retrieve gateway audit/telemetry data |
 | `GET` | `/health` | Liveness probe with config readiness |
 | `GET` | `/ready` | Readiness probe for config and ChromaDB |
@@ -313,6 +314,21 @@ to the configured downstream LLM.
 ```json
 {
   "prompt": "Explain how TLS certificates work."
+}
+```
+
+### `POST /v1/chat/completions`
+
+OpenAI-compatible chat completions proxy. Accepts `X-API-Key` or
+`Authorization: Bearer`. The gateway inspects inbound messages, forwards
+permitted requests to `UPSTREAM_BASE_URL`, and scans assistant output with
+Layer 1 before returning JSON or SSE (`stream: true`).
+
+```json
+{
+  "model": "openai/gpt-oss-120b",
+  "messages": [{"role": "user", "content": "Explain how TLS certificates work."}],
+  "stream": false
 }
 ```
 
@@ -348,10 +364,19 @@ SENTINEL_GATEWAY_KEY=choose-a-secret-key     # dashboard credential; must match 
 ANONYMIZED_TELEMETRY=False
 POLICY_SCORE_THRESHOLD=0.16                  # minimum Chroma relevance/similarity score
 # INSPECT_RATE_LIMIT=1000/minute             # optional: raise the 10/minute default for offline evals
+# CHAT_RATE_LIMIT=5/minute
 # MAX_REQUEST_BODY_BYTES=262144
 # LAYER1_TIMEOUT_SECONDS=5
 # LLM_TIMEOUT_SECONDS=30
 # LOG_LEVEL=INFO
+# UPSTREAM_BASE_URL=https://api.groq.com/openai/v1
+# UPSTREAM_API_KEY=your_upstream_api_key_here  # falls back to GROQ_API_KEY
+# UPSTREAM_DEFAULT_MODEL=openai/gpt-oss-120b
+# UPSTREAM_TIMEOUT_SECONDS=30
+# STREAM_SCAN_WINDOW_CHARS=512
+# FAILURE_MODE_LAYER1=fail_closed
+# FAILURE_MODE_LAYER2=fail_closed
+# FAILURE_MODE_OUTBOUND=fail_closed
 ```
 
 ### 5. Deploy the Stack
@@ -430,8 +455,12 @@ ai-trust-gateway/
 │   │   ├── config.py               # pydantic-settings configuration
 │   │   ├── logging.py              # JSON logging with secret redaction
 │   │   └── metrics.py              # Prometheus counters and histograms
+│   ├── services/
+│   │   ├── proxy.py                # Inbound sanitization and outbound response scanning
+│   │   └── upstream.py             # httpx multi-provider chat completions client
 │   ├── security/
 │   │   ├── deterministic.py        # Layer 1: Presidio & Custom Regex engine
+│   │   ├── outbound.py             # Layer 1 outbound scan and SSE holdback
 │   │   ├── embeddings.py           # FastEmbed adapter for LangChain
 │   │   ├── policy_db.py            # ChromaDB policy store
 │   │   └── semantic_router.py      # Layer 2: LangGraph & ChromaDB RAG
