@@ -11,6 +11,7 @@ pydantic==2.13.5
 pydantic-settings==2.15.0
 python-dotenv==1.0.1
 prometheus-client==0.27.0
+cachetools==8.0.5
 
 # --- Security Layer 1 (Deterministic) ---
 presidio-analyzer==2.2.354

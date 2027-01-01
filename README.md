@@ -33,9 +33,12 @@
 4. [Key Features](#key-features)
 5. [Decision Matrix](#decision-matrix)
 6. [Evaluation](#evaluation-snapshot)
-7. [API Reference and Endpoints](#api-reference-and-endpoints)
-8. [Installation and Quickstart](#installation-and-quickstart)
-9. [Repository Structure](#repository-structure)
+7. [Threat Model](#threat-model)
+8. [Known Limitations](#known-limitations)
+9. [Comparison with Other Guardrail Toolkits](#comparison-with-other-guardrail-toolkits)
+10. [API Reference and Endpoints](#api-reference-and-endpoints)
+11. [Installation and Quickstart](#installation-and-quickstart)
+12. [Repository Structure](#repository-structure)
 
 ---
 
@@ -97,15 +100,43 @@ Layer 1 handles high-confidence threats without invoking an LLM.
 Only requests requiring semantic analysis reach Layer 2.
 
 This reduces unnecessary inference, downstream API calls, and security analysis cost while preserving a deeper inspection path for ambiguous requests.
+
+Clients can skip Layer 2 entirely with `X-Sentinel-Mode: fast` or `SENTINEL_DEFAULT_MODE=fast`. Fast mode still runs inbound and outbound Layer 1 scans. It does not run semantic classification, policy retrieval, or the LLM judge, so it will miss attacks that Layer 1 cannot see.
+
 #  System Architecture
 
-Sentinel operates as a dual-layer reverse proxy utilizing FastAPI. Incoming prompts pass through Layer 1 for deterministic scanning and Layer 2 for semantic analysis before hitting the final decision logic[cite: 1]. The entire stack, including the API, ChromaDB vector store, SQLite audit log, and a Streamlit SOC dashboard, is deployed via Docker Compose
+Sentinel is a FastAPI reverse proxy. The OpenAI-compatible path is `POST /v1/chat/completions`. Compatibility routes `POST /v1/inspect` and `POST /v1/chat` use the same inbound pipeline. After auth and rate limits, Layer 1 scans and redacts the inbound payload. Full mode then runs optional Layer 2 semantic evaluation, with an in-memory TTL/LRU cache keyed on the normalized prompt hash and active policy version. Permitted traffic is forwarded to `UPSTREAM_BASE_URL`. Assistant output is scanned again with Layer 1 before JSON or SSE is returned. Decisions are written to SQLite, and Prometheus metrics are exposed at `/metrics`. Markdown policies can be reindexed without restarting the process through `POST /admin/policies/reload`.
 
-![Architecture](./app/ui/assets/architecture.png)
+```mermaid
+flowchart TD
+  client[API client] --> gateway[FastAPI gateway]
+  dashboard[Streamlit SOC dashboard] --> gateway
+  gateway --> auth[X-API-Key or Bearer auth plus rate limits]
+  auth --> mode{Inspection mode}
+  mode -->|full or fast| l1in[Layer 1 inbound scan]
+  l1in -->|credential hard block| blockL1[BLOCK]
+  l1in --> skipL2{Fast mode?}
+  skipL2 -->|yes| upstream[Upstream chat completions]
+  skipL2 -->|no| cache{Layer 2 cache}
+  cache -->|hit| decide[ALLOW REDACT or BLOCK]
+  cache -->|miss| l2[Layer 2 classify retrieve judge]
+  l2 --> chroma[ChromaDB policy vectors]
+  l2 --> groq[Groq classifier and judge]
+  l2 --> decide
+  decide -->|BLOCK| blockL2[BLOCK]
+  decide -->|ALLOW or REDACT| upstream
+  upstream --> l1out[Layer 1 outbound scan]
+  l1out --> client
+  gateway --> sqlite[SQLite audit log]
+  gateway --> metrics[Prometheus /metrics]
+  admin[POST /admin/policies/reload] --> chroma
+```
+
+The API, ChromaDB vector store, SQLite audit log, and Streamlit SOC dashboard still deploy together with Docker Compose.
 
 #  Request Lifecycle
 
-This flow illustrates the system's early-exit architecture designed to minimize API latency. Requests are first evaluated for valid API keys and rate limits. The pipeline can terminate early by returning a BLOCK decision at Layer 1 (for hard credentials) or Layer 2 (for policy violations), ensuring that only safe ALLOW or REDACT decisions are ever forwarded to the downstream LLM.
+Requests are first evaluated for valid API keys and rate limits. Layer 1 can BLOCK on hard credentials and skip Layer 2. In full mode, Layer 2 can BLOCK on policy violations. Fast mode skips Layer 2 after Layer 1. Only ALLOW or REDACT inbound decisions are forwarded to the upstream model. The OpenAI-compatible proxy then runs Layer 1 again on assistant output, including SSE holdback scanning for secrets split across chunks.
 
 ![lifecycle](./app/ui/assets/lifecycle.png)
 
@@ -118,7 +149,7 @@ Layer 1 utilizes Presidio, spaCy, and custom regex recognizers for high-speed de
 
 ##  Layer 2: Semantic Router
 
-Layer 2 employs a LangGraph workflow to manage context-aware semantic security. A 20B classifier first categorizes the prompt's intent; benign traffic takes a fast path to the end, while threat intents trigger a policy RAG retrieval step and a final evaluation by a 20B safeguard judge.
+Layer 2 employs a LangGraph workflow to manage context-aware semantic security. A 20B classifier first categorizes the prompt's intent; benign traffic takes a fast path to the end, while threat intents trigger a policy RAG retrieval step and a final evaluation by a 20B safeguard judge. Successful Layer 2 results and policy retrievals are cached in process memory with TTL and LRU eviction. A policy reload bumps the policy version and clears those caches.
 
 ### The Evaluation Workflow
 1. **Intent Classification:** Upon passing Layer 1, the sanitized prompt is evaluated to determine its underlying intent (e.g., *Data Extraction, Code Generation, Administrative Bypass*).
@@ -275,6 +306,48 @@ The results highlight the critical trade-offs between raw inference speed, hardw
 * **The Sentinel Approach (Orchestration):** Sentinel does not replace the 20B model; it optimizes its usage. By utilizing a local deterministic CPU engine (Layer 1), Sentinel neutralizes obvious threats and redacts PII instantly, saving remote API token costs. Only ambiguous, context-heavy prompts are forwarded to the 20B model (Layer 2), alongside specific RAG-injected corporate policies, ensuring the LLM acts as an informed judge rather than a blind filter.
 
 
+## Threat Model
+
+Sentinel is an inline request/response filter for LLM applications. It is designed to reduce a specific set of prompt and completion risks before traffic reaches or returns from an upstream model.
+
+**In scope**
+
+- Credential and secret leakage in prompts or model output, including AWS keys, OpenAI-style keys, JWTs, and private keys
+- Common PII exposure, with deterministic redaction for entities such as email, phone, payment card, SSN, PAN, and Aadhaar
+- Direct prompt-injection and jailbreak phrasing covered by Layer 2 and the post-judge keyword floor
+- Data-extraction and malicious-code requests that match the three Markdown policies currently shipped with the gateway
+- Basic abuse controls already in the proxy: API-key auth, request body limits, and per-key rate limits
+
+**Out of scope**
+
+- Theft of model weights, training-data extraction, or provider-side account compromise
+- Tool, plugin, or agent abuse after a prompt has already been allowed
+- Multi-tenant isolation, end-user identity, or authorization beyond the gateway API key
+- Guaranteed resistance to novel jailbreaks, obfuscation, or multi-turn attacks
+- Semantic coverage in `X-Sentinel-Mode: fast`, which intentionally skips Layer 2
+- **LLM-judge prompt injection:** the untrusted user payload is still interpolated into the judge prompt. A crafted payload can try to override the judge instructions. The judge prompt tells the model to treat the payload as data, but that is a mitigation, not a hard boundary
+
+## Known Limitations
+
+- **Layer 2 cold latency:** a full semantic evaluation still averages about 2.67 s on the published 150-case run, with P95 around 4.51 s. Cache hits avoid repeat Groq calls for the same normalized prompt and policy version, but the first request for a prompt remains expensive.
+- **Frozen 150-case suite:** `POLICY_SCORE_THRESHOLD=0.16` and the reported accuracy numbers were calibrated on [`tests/test_cases.json`](./tests/test_cases.json). That suite is useful as a regression check and can overfit the current policies, embeddings, and keyword floor. Held-out sets such as JailbreakBench are the better check for generalization.
+- **SQLite concurrency ceiling:** audit writes go to a local SQLite database. That is enough for a single gateway process and the Streamlit reader, but SQLite serializes writers and is not a substitute for a networked audit store under high concurrent load.
+- **Process-local cache and policy version:** Layer 2 and policy caches live in memory. Multiple Uvicorn workers do not share cache entries, and a reload on one worker does not invalidate another worker.
+
+## Comparison with Other Guardrail Toolkits
+
+| Capability | Sentinel | NeMo Guardrails | LLM Guard | Guardrails AI |
+|---|---|---|---|---|
+| Deployment shape | FastAPI reverse proxy with optional Streamlit dashboard | Python library or guardrails server; Colang rails | Python scanner library or API server | Validator library, Hub packages, or Guard server |
+| Policy model | Markdown policies retrieved from ChromaDB and judged by an LLM | Programmable input, dialog, retrieval, execution, and output rails | Ordered input and output scanners | Composed validators with on-fail actions |
+| PII / secrets | Presidio plus custom regex; inbound redaction and outbound Layer 1 scan | Available through rails and integrations | Dedicated secrets and anonymize scanners | Hub validators for PII and related checks |
+| Output scanning | Layer 1 scan of assistant JSON and SSE | Output rails | Output scanners | Output guards |
+| Semantic / policy reasoning | Optional Layer 2 classifier, RAG, and judge; skippable in fast mode | Dialog and topical control are first-class | Primarily scanner scores and classifiers | Mix of deterministic validators and model-backed checks |
+| Operational caveat | Layer 2 latency, LLM-judge injection, SQLite audit store | Colang and rail configuration add a learning curve | Coverage depends on which scanners are enabled | Validator quality and latency vary by Hub package |
+
+This table is a deployment comparison, not a claim that one toolkit replaces the others. Sentinel is a gateway with a fixed dual-layer pipeline. The other projects are general-purpose guardrail frameworks that applications embed or host themselves.
+
+
 ## API Reference and Endpoints
 
 Sentinel exposes a REST API for inspecting and securing LLM requests.
@@ -284,10 +357,13 @@ Sentinel exposes a REST API for inspecting and securing LLM requests.
 | `POST` | `/v1/inspect` | Inspect a prompt and return the security decision |
 | `POST` | `/v1/chat` | Secure a prompt and optionally forward it to the downstream LLM |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible proxy with inbound inspection, SSE streaming, and outbound Layer 1 scanning |
+| `POST` | `/admin/policies/reload` | Re-read Markdown policies, rebuild ChromaDB, bump policy version, and clear Layer 2 caches |
 | `GET` | `/v1/telemetry` | Retrieve gateway audit/telemetry data |
 | `GET` | `/health` | Liveness probe with config readiness |
 | `GET` | `/ready` | Readiness probe for config and ChromaDB |
-| `GET` | `/metrics` | Prometheus metrics scrape endpoint |
+| `GET` | `/metrics` | Prometheus metrics scrape endpoint, including cache hit/miss and pipeline mode counters |
+
+Send `X-Sentinel-Mode: fast` to skip Layer 2 on `/v1/inspect`, `/v1/chat`, and `/v1/chat/completions`. Send `X-Sentinel-Mode: full` to force the semantic path even when `SENTINEL_DEFAULT_MODE=fast`. Completions responses echo the selected mode in `X-Sentinel-Mode`.
 
 ### `POST /v1/inspect`
 
@@ -332,6 +408,15 @@ Layer 1 before returning JSON or SSE (`stream: true`).
 }
 ```
 
+### `POST /admin/policies/reload`
+
+Protected by `X-Admin-Key` matching `SENTINEL_ADMIN_KEY`. This key is separate from client `SENTINEL_API_KEYS`. A missing header returns 401. A wrong or unconfigured admin key returns 403. A successful reload returns the Markdown policy count and the new policy version.
+
+```bash
+curl -X POST http://localhost:8000/admin/policies/reload \
+  -H "X-Admin-Key: $SENTINEL_ADMIN_KEY"
+```
+
 
 
 ## Installation and Quickstart 
@@ -361,8 +446,14 @@ Create a `.env` file in the root directory and add your API credentials:
 GROQ_API_KEY=your_groq_api_key_here
 SENTINEL_API_KEYS=choose-a-secret-key        # comma-separated; clients send it as X-API-Key
 SENTINEL_GATEWAY_KEY=choose-a-secret-key     # dashboard credential; must match a SENTINEL_API_KEYS entry
+SENTINEL_ADMIN_KEY=choose-a-separate-admin-key  # required for POST /admin/policies/reload
 ANONYMIZED_TELEMETRY=False
 POLICY_SCORE_THRESHOLD=0.16                  # minimum Chroma relevance/similarity score
+# SENTINEL_DEFAULT_MODE=full                 # set to fast to skip Layer 2 unless X-Sentinel-Mode: full
+# LAYER2_CACHE_TTL_SECONDS=300
+# LAYER2_CACHE_MAXSIZE=1024
+# POLICY_CACHE_TTL_SECONDS=300
+# POLICY_CACHE_MAXSIZE=1024
 # INSPECT_RATE_LIMIT=1000/minute             # optional: raise the 10/minute default for offline evals
 # CHAT_RATE_LIMIT=5/minute
 # MAX_REQUEST_BODY_BYTES=262144
@@ -452,6 +543,7 @@ ai-trust-gateway/
 │   ├── main.py                     # FastAPI application entrypoint & proxy routes
 │   ├── database.py                 # SQLite SQLAlchemy configuration
 │   ├── core/
+│   │   ├── cache.py                # Thread-safe TTL/LRU cache helpers
 │   │   ├── config.py               # pydantic-settings configuration
 │   │   ├── logging.py              # JSON logging with secret redaction
 │   │   └── metrics.py              # Prometheus counters and histograms
