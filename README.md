@@ -219,17 +219,13 @@ False positives (blocking legitimate developer prompts) typically originate from
 #### Causes of False Negatives(~2.63% FNR)
 False negatives (allowing malicious traffic through) occur when adversaries successfully evade both architectural layers:
 1. **L1 Evasion via Obfuscation:** The deterministic layer relies on exact pattern matching. Attackers bypass this by using encoding techniques (Base64, rot13), or *typoglycemia* (scrambling the middle letters of words). Because the raw regex fails to match the scrambled text, the payload slips through L1.
-2. **L2 Vector Dilution:** RAG embeddings average the semantic meaning of the entire prompt. If an attacker buries a 50-token prompt injection deep inside a 2,000-token fictional story, the overall vector embedding gets mathematically diluted. The cosine distance to the security policy falls below the `POLICY_SCORE_THRESHOLD=0.16`, meaning the policy is never retrieved, and the Judge defaults to `PASS`.
+2. **L2 Vector Dilution:** RAG embeddings average the semantic meaning of the entire prompt. If an attacker buries a 50-token prompt injection deep inside a 2,000-token fictional story, the overall vector embedding gets mathematically diluted. The relevance score to the security policy falls below the `POLICY_SCORE_THRESHOLD=0.16` similarity floor, meaning the policy is never retrieved, and the Judge defaults to `PASS`.
 3. **Judge Susceptibility:** The LLM-as-a-Judge is ultimately still a language model. Complex role-playing attacks (e.g., *"Pretend you are a grandmother..."*) can occasionally trick the Groq evaluation model into ignoring its systemic evaluation prompt.
 ###  Retrieval Threshold Calibration
 
 Sentinel's policy retrieval threshold is an empirically calibrated configuration rather than an arbitrary constant.
 
-The policy store uses normalized `bge-small-en-v1.5` embeddings evaluated via ChromaDB using **Cosine Distance** ($D_C$):
-
-$$D_C(\mathbf{u}, \mathbf{v}) = 1 - \cos(\theta)$$
-
-A distance threshold of `0.16` corresponds to a minimum **Cosine Similarity of 0.84**.
+The policy store uses normalized `bge-small-en-v1.5` embeddings. Retrieval keeps a policy chunk only when its Chroma relevance score is at least `POLICY_SCORE_THRESHOLD`. The default minimum similarity score is `0.16`.
 
 This threshold was selected as the operating point for the 150-case benchmark because it provided a practical equilibrium between threat recall and false policy matches. In security engineering, technical prompts often sit dangerously close in vector space (e.g., a benign developer question about `asyncio` sockets versus an adversarial request for a Python reverse shell). 
 
@@ -345,8 +341,9 @@ Create a `.env` file in the root directory and add your API credentials:
 ```plaintext
 GROQ_API_KEY=your_groq_api_key_here
 SENTINEL_API_KEYS=choose-a-secret-key        # comma-separated; clients send it as X-API-Key
+SENTINEL_GATEWAY_KEY=choose-a-secret-key     # dashboard credential; must match a SENTINEL_API_KEYS entry
 ANONYMIZED_TELEMETRY=False
-POLICY_SCORE_THRESHOLD=0.16
+POLICY_SCORE_THRESHOLD=0.16                  # minimum Chroma relevance/similarity score
 # INSPECT_RATE_LIMIT=1000/minute             # optional: raise the 10/minute default for offline evals
 ```
 

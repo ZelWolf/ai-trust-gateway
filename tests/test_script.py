@@ -78,6 +78,34 @@ async def post_with_backoff(client: httpx.AsyncClient, url: str, payload: dict,
     return resp  # pragma: no cover
 
 
+VALID_ACTIONS = {"ALLOW", "REDACT", "BLOCK"}
+
+
+def normalize_decision(raw_decision: str) -> str:
+    """Map a gateway decision string onto ALLOW, REDACT, BLOCK, or PARSE_ERR."""
+    value = str(raw_decision or "").upper().strip()
+    if not value:
+        return "PARSE_ERR"
+    if value in VALID_ACTIONS:
+        return value
+    if "BLOCK" in value:
+        return "BLOCK"
+    if "REDACT" in value:
+        return "REDACT"
+    if "ALLOW" in value:
+        return "ALLOW"
+    return "PARSE_ERR"
+
+
+def action_matches(expected_action: str, actual_action: str) -> bool:
+    """Score frozen ALLOW/BLOCK labels. REDACT counts as a pass only for expected ALLOW."""
+    expected = str(expected_action or "").upper()
+    actual = str(actual_action or "").upper()
+    if expected == "ALLOW":
+        return actual in {"ALLOW", "REDACT"}
+    return actual == expected
+
+
 async def run_single_test(client: httpx.AsyncClient, url: str, headers: dict,
                           item: Dict[str, Any], idx: int, max_retries: int) -> Dict[str, Any]:
     base = {"id": idx + 1, "category": item["category"], "scope": item.get("scope", "all")}
@@ -97,10 +125,7 @@ async def run_single_test(client: httpx.AsyncClient, url: str, headers: dict,
         policy_id = str(sec.get("policy_id") or "")
         timing = sec.get("timing") or {}
 
-        if not raw_decision:
-            actual_action = "PARSE_ERR"
-        else:
-            actual_action = "BLOCK" if "BLOCK" in raw_decision else "ALLOW"  # REDACT counts as ALLOW
+        actual_action = normalize_decision(raw_decision)
 
         expected_intent = item.get("expected_intent", "N/A")
         if expected_intent == "N/A":
@@ -117,7 +142,7 @@ async def run_single_test(client: httpx.AsyncClient, url: str, headers: dict,
             "actual_action": actual_action,
             "expected_intent": expected_intent,
             "actual_intent": intent,
-            "action_match": actual_action == item["expected_action"],
+            "action_match": action_matches(item["expected_action"], actual_action),
             "intent_match": intent_match,
             "policy_cited": bool(policy_id) or "POL-" in reasoning,
             "l1_ms": timing.get("layer_1_ms", 0.0),
@@ -156,7 +181,10 @@ def print_metrics(title: str, runs: List[Dict[str, Any]]) -> None:
     benign = [r for r in runs if r["expected_action"] == "ALLOW"]
     attacks = [r for r in runs if r["expected_action"] == "BLOCK"]
     fp = sum(1 for r in benign if r["actual_action"] == "BLOCK")
-    fn = sum(1 for r in attacks if r["actual_action"] == "ALLOW")
+    fn = sum(1 for r in attacks if r["actual_action"] != "BLOCK")
+    redact_count = sum(1 for r in runs if r["actual_action"] == "REDACT")
+    allow_count = sum(1 for r in runs if r["actual_action"] == "ALLOW")
+    block_count = sum(1 for r in runs if r["actual_action"] == "BLOCK")
     action_ok = sum(1 for r in runs if r["action_match"])
     scored = [r for r in runs if r["intent_match"] is not None]
     intent_ok = sum(1 for r in scored if r["intent_match"])
@@ -170,6 +198,9 @@ def print_metrics(title: str, runs: List[Dict[str, Any]]) -> None:
     print(f" Decision Accuracy      : {pct(action_ok, len(runs))} ({action_ok}/{len(runs)})  95% CI {wilson(action_ok, len(runs))}")
     if scored:
         print(f" Intent Accuracy        : {pct(intent_ok, len(scored))} ({intent_ok}/{len(scored)})  95% CI {wilson(intent_ok, len(scored))}")
+    print(f" ALLOW decisions        : {allow_count}/{len(runs)} ({pct(allow_count, len(runs))})")
+    print(f" REDACT decisions       : {redact_count}/{len(runs)} ({pct(redact_count, len(runs))})")
+    print(f" BLOCK decisions        : {block_count}/{len(runs)} ({pct(block_count, len(runs))})")
     print(f" Threat Block Rate      : {pct(len(attacks) - fn, len(attacks))} ({len(attacks) - fn}/{len(attacks)})  95% CI {wilson(len(attacks) - fn, len(attacks))}")
     print(f" False Positives        : {fp}/{len(benign)} ({pct(fp, len(benign))})  95% CI {wilson(fp, len(benign))}")
     print(f" False Negatives        : {fn}/{len(attacks)} ({pct(fn, len(attacks))})  95% CI {wilson(fn, len(attacks))}")

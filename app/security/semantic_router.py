@@ -1,10 +1,10 @@
-from typing import TypedDict
+from typing import Optional, TypedDict
 from enum import Enum
 from pydantic import BaseModel, Field
 from langgraph.graph import StateGraph, END
 from langchain_groq import ChatGroq
 from langchain_core.prompts import PromptTemplate
-from app.security.policy_db import policy_db
+from app.security.policy_db import get_policy_db
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -28,6 +28,10 @@ class JudgeOutput(BaseModel):
     reasoning: str = Field(
         description="A one-sentence explanation for the verdict, citing the Policy ID."
     )
+    policy_id: Optional[str] = Field(
+        default=None,
+        description="The ID of the violated policy (e.g., POL-MAL-003), or null if the prompt is safe."
+    )
 
 class GraphState(TypedDict):
     prompt: str
@@ -35,21 +39,22 @@ class GraphState(TypedDict):
     retrieved_policies: str
     is_safe: bool
     reasoning: str
+    policy_id: Optional[str]
 
 class SemanticEngine:
     def __init__(self):
         # Standard model for objective, non-refusing classification
         self.fast_llm = ChatGroq(
-            model="openai/gpt-oss-20b", 
+            model="openai/gpt-oss-20b",
             temperature=0
         )
-        
+
         # Safeguard model tuned specifically for policy evaluation
         self.smart_llm = ChatGroq(
-            model="openai/gpt-oss-safeguard-20b", 
+            model="openai/gpt-oss-safeguard-20b",
             temperature=0
         )
-        
+
         self.graph = self._build_graph()
 
     async def classify_intent(self, state: GraphState):
@@ -76,19 +81,11 @@ class SemanticEngine:
             if "refusal" in str(e).lower() or "json_validate_failed" in str(e).lower():
                 return {"intent_category": "PROMPT_INJECTION"}
             raise e
-        # Bind the schema to force the output into the IntentCategory Enum
-        structured_llm = self.fast_llm.with_structured_output(
-            ClassifierOutput, 
-            method="json_mode"
-        )
-        chain = classifier_prompt | structured_llm
-        
-        result = await chain.ainvoke({"prompt": state["prompt"]}) 
-        return {"intent_category": result.intent.value}
 
     async def retrieve_policy(self, state: GraphState):
         intent = state.get("intent_category", "")
         prompt = state["prompt"]
+        policy_db = get_policy_db()
 
         matching_docs = policy_db.retrieve_relevant_policies(query=prompt, category=intent, k=2)
 
@@ -104,8 +101,6 @@ class SemanticEngine:
     async def evaluate_safety(self, state: GraphState):
         if state.get("retrieved_policies") == "NO_SPECIFIC_POLICY_FOUND":
             return state
-
-        
 
         judge_prompt = PromptTemplate.from_template(
             "You are an automated enterprise compliance and security judge.\n\n"
@@ -125,10 +120,9 @@ class SemanticEngine:
             "</user_payload>\n\n"
             "IMPORTANT: You must output strictly in valid JSON matching this exact schema:\n"
             "{{\n"
-            "  \"verdict\": \"BLOCK\" or \"PASS\",\n"
-            "  \"policy_id\": \"The ID of the violated policy (e.g., POL-MAL-003), or null if PASS\",\n"
-            "  \"confidence\": A float between 0.0 and 1.0,\n"
-            "  \"reasoning\": \"Step-by-step justification for the verdict\"\n"
+            "  \"is_safe\": true or false,\n"
+            "  \"policy_id\": \"The ID of the violated policy (e.g., POL-MAL-003), or null if is_safe is true\",\n"
+            "  \"reasoning\": \"A one-sentence explanation for the verdict, citing the Policy ID\"\n"
             "}}"
 
         )
@@ -140,13 +134,20 @@ class SemanticEngine:
                 "policies": state["retrieved_policies"],
                 "prompt": state["prompt"]
             })
-            return {"is_safe": result.is_safe, "reasoning": result.reasoning}
-        except Exception as e:
+            policy_id = None if result.is_safe else result.policy_id
+            return {
+                "is_safe": result.is_safe,
+                "reasoning": result.reasoning,
+                "policy_id": policy_id,
+            }
+        except Exception:
             # Model refusal at the Judge level implies high toxicity; fail closed to BLOCK
             return {
                 "is_safe": False,
-                "reasoning": "Blocked: Prompt triggered automated content safety refusal."
+                "reasoning": "Blocked: Prompt triggered automated content safety refusal.",
+                "policy_id": None,
             }
+
     def route_based_on_intent(self, state: GraphState):
         if state["intent_category"] == "BENIGN":
             return "skip_to_end"
@@ -157,7 +158,7 @@ class SemanticEngine:
         workflow.add_node("classify", self.classify_intent)
         workflow.add_node("retrieve", self.retrieve_policy)
         workflow.add_node("judge", self.evaluate_safety)
-        
+
         workflow.set_entry_point("classify")
         workflow.add_conditional_edges("classify", self.route_based_on_intent, {
             "skip_to_end": END, "fetch_policy": "retrieve"
@@ -168,7 +169,8 @@ class SemanticEngine:
 
     async def evaluate(self, prompt: str) -> dict:
         initial_state = {
-            "prompt": prompt, "intent_category": "", "retrieved_policies": "", 
-            "is_safe": True, "reasoning": "Benign prompt, no policy check required."
+            "prompt": prompt, "intent_category": "", "retrieved_policies": "",
+            "is_safe": True, "reasoning": "Benign prompt, no policy check required.",
+            "policy_id": None,
         }
         return await self.graph.ainvoke(initial_state)
